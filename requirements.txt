@@ -1,0 +1,5 @@
+# Install next to the script with:
+#   python -m pip install --target lib -r requirements.txt
+python-kasa>=0.13,<0.14   # Tapo bulb (optional)
+pystray>=0.19             # tray icon (optional)
+pillow>=10                # tray icon image (optional)

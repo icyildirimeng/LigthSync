@@ -1,0 +1,20 @@
+# Personal, machine-specific files: never commit these
+light_sync_config.json
+screen_curves.json
+light_sync.log
+*.log
+
+# Installed libraries (see requirements.txt)
+lib/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
