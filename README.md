@@ -79,9 +79,9 @@ Pick the screen movies play on in the dropdown next to **Movie mode on** (the bi
 
 Anything unticked keeps its normal level, colour and schedule. The lights dim in dark scenes and go plain white when the picture has hardly any colour.
 
-The movie screen is sampled 5 times a second at 48×27 pixels. Each sample costs about 20 ms of CPU, under 10% of one core, and only while movie mode is on. Changing your screen arrangement or main display is picked up within a few seconds.
+The movie screen is sampled 5 times a second at 48×27 pixels, with the Windows **Desktop Duplication** API: the graphics card shrinks each frame and only the small picture is copied back. A sample takes under 1 ms (about 20 ms with the older GDI method on a 1440p screen), and only while movie mode is on. Each sampled pixel is the average of a block of the screen, so small bright details don't make the colours jump. If Desktop Duplication isn't available, Light Sync falls back to GDI by itself, and `"movie_capture": "gdi"` forces it. Changing your screen arrangement or main display is picked up within a few seconds.
 
-**Limitation:** DRM-protected video in a browser (Netflix, Disney+ and others in Edge or Chrome) shows up black to screen capture, so the lights can't follow it. Local video files and YouTube work.
+**Limitation:** DRM-protected video in a browser (Netflix, Disney+ and others in Edge or Chrome) shows up black to every screen capture method, so the lights can't follow it. Local video files and YouTube work. The log notes when protected video is being blacked out.
 
 ## Schedule
 
@@ -114,6 +114,7 @@ Settings are saved in `light_sync_config.json` next to the script. It's created 
 | `red_screen_k` | 1200 | Screen tint while the red light is on. |
 | `movie_monitor` | biggest screen | The screen movie mode samples. |
 | `movie_hz` | 5 | Movie mode samples per second. |
+| `movie_capture` | `auto` | `auto`: Desktop Duplication, falling back to GDI. `gdi`: always GDI. |
 | `bias_area` | 0.4 | Top part of the picture the bias light follows (1.0 = whole picture). |
 | `side_strength` | 0.7 | Side screen glow brightness (also the slider). |
 | `side_smooth` | 0.5 | Side screen softness: 0 = sharp and quick, 1 = very soft and slow. |

@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import uuid
 from ctypes import wintypes
 from tkinter import ttk
 
@@ -94,7 +95,8 @@ DEFAULTS = {
     "red_screen_k": 1200,    # screen tint while the red light is on
     "movie": False,          # lights follow the picture on one monitor
     "movie_monitor": "",     # the screen movies play on (empty: the biggest screen)
-    "movie_hz": 5,           # screen samples per second in movie mode (~18 ms each)
+    "movie_hz": 5,           # screen samples per second in movie mode
+    "movie_capture": "auto", # "auto": Desktop Duplication, GDI if unavailable; "gdi": always GDI
     "bias_area": 0.4,        # movie mode: the WiZ takes its colour from this top part of the picture
     "movie_wiz": True,       # movie mode drives the bias light (WiZ)
     "movie_tapo": True,      # movie mode drives the room light (Tapo)
@@ -360,13 +362,262 @@ class _BitmapInfoHeader(ctypes.Structure):
                 ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
 
 
+class _GUID(ctypes.Structure):
+    _fields_ = [("d1", ctypes.c_uint32), ("d2", ctypes.c_uint16), ("d3", ctypes.c_uint16), ("d4", ctypes.c_ubyte * 8)]
+
+
+def _guid(text):
+    return _GUID.from_buffer_copy(uuid.UUID(text).bytes_le)
+
+
+_IID_DXGI_FACTORY1 = _guid("770aae78-f26f-4dba-a829-253c83d1b387")
+_IID_DXGI_OUTPUT1 = _guid("00cddea8-939b-4b83-a340-a685226666cc")
+_IID_D3D11_TEXTURE2D = _guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c")
+_DXGI_NOT_FOUND, _DXGI_ACCESS_LOST, _DXGI_WAIT_TIMEOUT = 0x887A0002, 0x887A0026, 0x887A0027
+_BGRA8 = 87  # DXGI_FORMAT_B8G8R8A8_UNORM, what desktop duplication hands out
+
+
+class _DxgiOutputDesc(ctypes.Structure):
+    _fields_ = [("DeviceName", ctypes.c_wchar * 32), ("Desktop", wintypes.RECT), ("Attached", wintypes.BOOL),
+                ("Rotation", ctypes.c_uint), ("Monitor", wintypes.HMONITOR)]
+
+
+class _DuplDesc(ctypes.Structure):  # DXGI_OUTDUPL_DESC (the mode desc is 7 UINTs)
+    _fields_ = [("Mode", ctypes.c_uint * 7), ("Rotation", ctypes.c_uint), ("InSystemMemory", wintypes.BOOL)]
+
+
+class _FrameInfo(ctypes.Structure):  # DXGI_OUTDUPL_FRAME_INFO
+    _fields_ = [("LastPresentTime", ctypes.c_int64), ("LastMouseUpdateTime", ctypes.c_int64),
+                ("AccumulatedFrames", ctypes.c_uint), ("RectsCoalesced", wintypes.BOOL),
+                ("ProtectedContentMaskedOut", wintypes.BOOL), ("Pointer", wintypes.POINT),
+                ("PointerVisible", wintypes.BOOL), ("TotalMetadataBufferSize", ctypes.c_uint),
+                ("PointerShapeBufferSize", ctypes.c_uint)]
+
+
+class _Tex2DDesc(ctypes.Structure):  # D3D11_TEXTURE2D_DESC
+    _fields_ = [(n, ctypes.c_uint) for n in ("Width", "Height", "MipLevels", "ArraySize", "Format", "SampleCount",
+                                              "SampleQuality", "Usage", "BindFlags", "CPUAccessFlags", "MiscFlags")]
+
+
+class _Mapped(ctypes.Structure):  # D3D11_MAPPED_SUBRESOURCE
+    _fields_ = [("pData", ctypes.c_void_p), ("RowPitch", ctypes.c_uint), ("DepthPitch", ctypes.c_uint)]
+
+
+_COM_PROTOS = {}
+
+
+def _com(obj, index, argtypes, *args, restype=ctypes.c_long):
+    """Call method number `index` of a COM object's vtable (indices from the Windows SDK headers)."""
+    key = (index, restype, argtypes)
+    proto = _COM_PROTOS.get(key) or _COM_PROTOS.setdefault(key, ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes))
+    vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    return proto(vtbl[index])(obj, *args)
+
+
+def _release(obj):
+    if obj:
+        _com(obj, 2, (), restype=ctypes.c_ulong)
+
+
+def _check(hr, what):
+    if hr < 0:
+        raise OSError(f"{what} failed (0x{hr & 0xFFFFFFFF:08X})")
+
+
+_VP = ctypes.c_void_p
+
+
+class _DesktopDuplication:
+    """Captures one display with the Desktop Duplication API. The graphics card
+    shrinks each frame (mipmaps, so every pixel is the average of a block of the
+    screen) and only a ~60x34 image is copied back, instead of GDI reading the
+    whole screen back from the graphics card on every sample.
+
+    DRM-protected video still comes out black: Windows masks it out of every
+    capture method."""
+
+    def __init__(self, device, grid):
+        self.device, self.grid = device, grid
+        self.ctx = self.dev = self.output = self.dupl = self.mip = self.srv = self.stage = None
+        self.size = None          # (w, h) of the frames, in the screen's unrotated orientation
+        self.last = None          # last pixels: returned again while the screen hasn't changed
+        self.masked = False
+        try:
+            self._open()
+            self._duplicate()
+            for _ in range(10):   # first frame: proves the whole pipeline works on this machine
+                if self._next(100) is not None:
+                    break
+            else:
+                raise OSError("no frame")
+        except Exception:
+            self.close()
+            raise
+
+    def _open(self):
+        dxgi, d3d = ctypes.WinDLL("dxgi"), ctypes.WinDLL("d3d11")
+        dxgi.CreateDXGIFactory1.argtypes = [_VP, _VP]
+        dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+        d3d.D3D11CreateDevice.argtypes = [_VP, ctypes.c_uint, _VP, ctypes.c_uint, _VP, ctypes.c_uint,
+                                          ctypes.c_uint, _VP, _VP, _VP]
+        d3d.D3D11CreateDevice.restype = ctypes.c_long
+        factory = _VP()
+        _check(dxgi.CreateDXGIFactory1(ctypes.byref(_IID_DXGI_FACTORY1), ctypes.byref(factory)), "CreateDXGIFactory1")
+        adapter = output = None
+        try:
+            i = 0
+            while output is None:   # find the graphics card output that shows this display
+                adapter = _VP()
+                hr = _com(factory, 12, (ctypes.c_uint, _VP), i, ctypes.byref(adapter))  # EnumAdapters1
+                if hr & 0xFFFFFFFF == _DXGI_NOT_FOUND:
+                    raise OSError(f"{self.device} not found on any graphics card")
+                _check(hr, "EnumAdapters1")
+                j = 0
+                while True:
+                    out = _VP()
+                    if _com(adapter, 7, (ctypes.c_uint, _VP), j, ctypes.byref(out)) < 0:  # EnumOutputs
+                        break
+                    desc = _DxgiOutputDesc()
+                    _com(out, 7, (_VP,), ctypes.byref(desc))  # GetDesc
+                    if desc.DeviceName == self.device:
+                        output = out
+                        break
+                    _release(out)
+                    j += 1
+                if output is None:
+                    _release(adapter)
+                    adapter = None
+                i += 1
+            self.output = _VP()
+            _check(_com(output, 0, (_VP, _VP), ctypes.byref(_IID_DXGI_OUTPUT1), ctypes.byref(self.output)),
+                   "IDXGIOutput1")
+            self.dev, self.ctx = _VP(), _VP()
+            _check(d3d.D3D11CreateDevice(adapter, 0, None, 0, None, 0, 7, ctypes.byref(self.dev), None,
+                                         ctypes.byref(self.ctx)), "D3D11CreateDevice")
+        finally:
+            _release(output)
+            _release(adapter)
+            _release(factory)
+
+    def _duplicate(self):
+        dupl = _VP()
+        _check(_com(self.output, 22, (_VP, _VP), self.dev, ctypes.byref(dupl)), "DuplicateOutput")
+        self.dupl = dupl
+        desc = _DuplDesc()
+        _com(dupl, 7, (_VP,), ctypes.byref(desc), restype=None)  # GetDesc
+        self.rotation = desc.Rotation  # 1 normal, 2 = 90, 3 = 180, 4 = 270 degrees
+
+    def _targets(self, w, h):
+        """Textures for the shrinking, sized for frames of w x h."""
+        for name in ("stage", "srv", "mip"):
+            _release(getattr(self, name))
+            setattr(self, name, None)
+        gw, gh = self.grid if self.rotation in (0, 1, 3) else self.grid[::-1]
+        level = 0
+        while (w >> (level + 1)) >= gw and (h >> (level + 1)) >= gh:
+            level += 1
+        mw, mh = max(1, w >> level), max(1, h >> level)
+        self.mip, self.srv, self.stage = _VP(), _VP(), _VP()
+        desc = _Tex2DDesc(w, h, level + 1, 1, _BGRA8, 1, 0, 0, 0x28, 0, 0x1)  # shader resource + render target, mips
+        _check(_com(self.dev, 5, (_VP, _VP, _VP), ctypes.byref(desc), None, ctypes.byref(self.mip)), "CreateTexture2D")
+        _check(_com(self.dev, 7, (_VP, _VP, _VP), self.mip, None, ctypes.byref(self.srv)), "CreateShaderResourceView")
+        desc = _Tex2DDesc(mw, mh, 1, 1, _BGRA8, 1, 0, 3, 0, 0x20000, 0)        # staging, CPU read
+        _check(_com(self.dev, 5, (_VP, _VP, _VP), ctypes.byref(desc), None, ctypes.byref(self.stage)), "CreateTexture2D")
+        self.size, self.level, self.mip_h = (w, h), level, mh
+        self._offsets = None  # worked out on the first read, once the row pitch is known
+        self._mip_w = mw
+
+    def _offsets_for(self, pitch):
+        """Byte offset in the small image for each sampled pixel, row by row, turned
+        back to the way the screen is shown if the display is rotated."""
+        gw, gh = self.grid
+        mw, mh = self._mip_w, self.mip_h
+        out = []
+        for gy in range(gh):
+            for gx in range(gw):
+                u, v = (gx + 0.5) / gw, (gy + 0.5) / gh
+                tu, tv = {2: (v, 1 - u), 3: (1 - u, 1 - v), 4: (1 - v, u)}.get(self.rotation, (u, v))
+                out.append(min(int(tv * mh), mh - 1) * pitch + min(int(tu * mw), mw - 1) * 4)
+        return out
+
+    def _read(self, frame):
+        desc = _Tex2DDesc()
+        _com(frame, 10, (_VP,), ctypes.byref(desc), restype=None)
+        if desc.Format != _BGRA8:
+            raise OSError(f"unexpected frame format {desc.Format}")
+        if (desc.Width, desc.Height) != self.size:
+            self._targets(desc.Width, desc.Height)
+        ctx = self.ctx
+        copy = (_VP, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, _VP, ctypes.c_uint, _VP)
+        _com(ctx, 46, copy, self.mip, 0, 0, 0, 0, frame, 0, None, restype=None)          # CopySubresourceRegion
+        _com(ctx, 54, (_VP,), self.srv, restype=None)                                     # GenerateMips
+        _com(ctx, 46, copy, self.stage, 0, 0, 0, 0, self.mip, self.level, None, restype=None)
+        m = _Mapped()
+        _check(_com(ctx, 14, (_VP, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, _VP),
+                    self.stage, 0, 1, 0, ctypes.byref(m)), "Map")                         # D3D11_MAP_READ
+        try:
+            buf = ctypes.string_at(m.pData, m.RowPitch * self.mip_h)
+        finally:
+            _com(ctx, 15, (_VP, ctypes.c_uint), self.stage, 0, restype=None)              # Unmap
+        if self._offsets is None:
+            self._offsets = self._offsets_for(m.RowPitch)
+        return [(buf[o + 2], buf[o + 1], buf[o]) for o in self._offsets]
+
+    def _next(self, timeout_ms):
+        """Pixels of a new frame, the last ones if nothing changed, or None."""
+        if self.dupl is None:
+            try:
+                self._duplicate()  # after a mode change, the lock screen, a UAC prompt...
+            except OSError:
+                return None
+        info, res = _FrameInfo(), _VP()
+        hr = _com(self.dupl, 8, (ctypes.c_uint, _VP, _VP), timeout_ms, ctypes.byref(info), ctypes.byref(res))
+        if hr & 0xFFFFFFFF == _DXGI_WAIT_TIMEOUT:
+            return self.last
+        if hr < 0:
+            _release(self.dupl)
+            self.dupl = None  # access lost: start again on the next sample
+            return self.last if hr & 0xFFFFFFFF == _DXGI_ACCESS_LOST else None
+        try:
+            if bool(info.ProtectedContentMaskedOut) != self.masked:
+                self.masked = not self.masked
+                log("movie: protected (DRM) video is blacked out for capture" if self.masked
+                    else "movie: no protected video on screen")
+            if info.LastPresentTime or self.last is None:  # 0: only the mouse moved
+                frame = _VP()
+                _check(_com(res, 0, (_VP, _VP), ctypes.byref(_IID_D3D11_TEXTURE2D), ctypes.byref(frame)),
+                       "ID3D11Texture2D")
+                try:
+                    self.last = self._read(frame)
+                finally:
+                    _release(frame)
+        finally:
+            _release(res)
+            _com(self.dupl, 14, ())  # ReleaseFrame
+        return self.last
+
+    def sample(self):
+        try:
+            return self._next(0)
+        except OSError as e:
+            log(f"movie: capture error: {e}")
+            return None
+
+    def close(self):
+        for name in ("stage", "srv", "mip", "dupl", "output", "ctx", "dev"):
+            _release(getattr(self, name))
+            setattr(self, name, None)
+
+
 class ScreenSampler:
-    """Shrinks one display's picture to a few hundred pixels with GDI. Cheap, but
-    DRM-protected video (Netflix in a browser, etc.) comes out black."""
+    """Shrinks one display's picture to 48x27 pixels. Uses Desktop Duplication
+    (the graphics card does the shrinking) and falls back to GDI where that isn't
+    available. Either way DRM-protected video (Netflix in a browser, etc.) comes
+    out black."""
 
     W, H = 48, 27
 
-    def __init__(self, device):
+    def __init__(self, device, backend=None):
         self.device = device
         self.rect = None
         u = ctypes.windll.user32
@@ -380,6 +631,15 @@ class ScreenSampler:
             return True
 
         u.EnumDisplayMonitors(None, None, _MonitorEnumProc(found), 0)
+        self._dd = None
+        self.backend = "gdi"
+        if backend != "gdi":
+            try:
+                self._dd = _DesktopDuplication(device, (self.W, self.H))
+                self.backend = "dxgi"
+                return
+            except Exception as e:
+                log(f"movie: desktop duplication not available for {device} ({e}), using GDI")
         self._screen = _usr.GetDC(None)
         self._mem = _gdi.CreateCompatibleDC(self._screen)
         self._bmp = _gdi.CreateCompatibleBitmap(self._screen, self.W, self.H)
@@ -393,6 +653,8 @@ class ScreenSampler:
         """List of (r, g, b) pixels, or None."""
         if not self.rect:
             return None
+        if self._dd:
+            return self._dd.sample()
         x, y, w, h = self.rect
         if not _gdi.StretchBlt(self._mem, 0, 0, self.W, self.H, self._screen, x, y, w, h, 0x00CC0020):
             return None
@@ -401,6 +663,9 @@ class ScreenSampler:
         return list(zip(b[2::4], b[1::4], b[0::4]))
 
     def close(self):
+        if self._dd:
+            self._dd.close()
+            return
         _gdi.DeleteObject(self._bmp)
         _gdi.DeleteDC(self._mem)
         _usr.ReleaseDC(None, self._screen)
@@ -1059,11 +1324,11 @@ class Worker(threading.Thread):
         mon = mons.get(key) or mons.get(self._lead) or next(iter(mons.values()), None)
         if not mon:
             return
-        sampler = ScreenSampler(mon["device"])
+        sampler = ScreenSampler(mon["device"], "gdi" if self.cfg.get("movie_capture") == "gdi" else None)
         new_track = lambda: {"rgb": None, "lum": 0.0, "bin": None, "grey": 0}  # noqa: E731
         self._movie = {"key": key, "sampler": sampler, "bias": new_track(), "room": new_track(),
                        "sent": None, "tapo_at": 0.0, "tapo_fut": None}
-        log(f"movie: on, sampling {mon['device']} {sampler.rect}")
+        log(f"movie: on, sampling {mon['device']} {sampler.rect} with {sampler.backend}")
 
     def _stop_movie(self):
         self._movie["sampler"].close()
