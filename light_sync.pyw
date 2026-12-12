@@ -108,6 +108,7 @@ DEFAULTS = {
     "tapo_ip": None,
     "tapo_mac": None,
     "poll_seconds": 2.0,
+    "window": None,          # [width, height, x, y] the main window was last left at
 }
 
 VCP_BRIGHTNESS = 0x10
@@ -1652,19 +1653,34 @@ class App:
 
         root.title(APP_TITLE)
         root.configure(bg=BG)
-        root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.hide)  # X goes to the tray; "Quit" exits
         self.flux = False            # f.lux running (then it keeps the screen tint)
         self.tray = None
+        self._style()
 
-        tk.Label(root, text=APP_TITLE, bg=BG, fg=FG, font=(FONT + " Semibold", 15)).pack(anchor="w", padx=18, pady=(14, 0))
+        # everything but the bottom row scrolls, so the window fits shorter screens
+        self.outer = tk.Frame(root, bg=BG)
+        self.outer.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(self.outer, bg=BG, highlightthickness=0, bd=0, yscrollincrement=20)
+        self.vbar = ttk.Scrollbar(self.outer, orient="vertical", command=self.canvas.yview,
+                                  style="LS.Vertical.TScrollbar")
+        self.canvas.configure(yscrollcommand=self.vbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        body = self.body = tk.Frame(self.canvas, bg=BG)
+        self._body_item = self.canvas.create_window(0, 0, window=body, anchor="nw")
+        body.bind("<Configure>", self._on_body_size)
+        self.canvas.bind("<Configure>", self._on_canvas_size)
+        root.bind_all("<MouseWheel>", self._on_wheel)
+        root.bind("<Configure>", self._remember_geometry)
+
+        tk.Label(body, text=APP_TITLE, bg=BG, fg=FG, font=(FONT + " Semibold", 15)).pack(anchor="w", padx=18, pady=(14, 0))
         self.status = {}
         for key, text in (("mon", "Monitor: connecting…"), ("wiz", "Bias light: searching…"),
                           ("tapo", "Room light: connecting…")):
-            self.status[key] = tk.Label(root, text=text, bg=BG, fg=MUTED, font=(FONT, 9), justify="left")
+            self.status[key] = tk.Label(body, text=text, bg=BG, fg=MUTED, font=(FONT, 9), justify="left")
             self.status[key].pack(anchor="w", padx=18)
             if key == "mon":
-                self.mon_frame = tk.Frame(root, bg=BG)  # one tick box per monitor
+                self.mon_frame = tk.Frame(body, bg=BG)  # one tick box per monitor
                 self.mon_frame.pack(anchor="w", padx=30)
         self.mon_vars = {}
 
@@ -1675,7 +1691,7 @@ class App:
         self.colour = tk.IntVar(value=self.cfg["colour"])
         self._section("Colour (K)", "Screens and both lights, like f.lux. Lower is warmer.")
         self._scale(1200, 6500, self.colour, resolution=50)
-        crow = tk.Frame(root, bg=BG)
+        crow = tk.Frame(body, bg=BG)
         crow.pack(anchor="w", padx=18, pady=(2, 0))
         self.tint_on = tk.BooleanVar(value=self.cfg["screen_tint"])
         self.red = tk.BooleanVar(value=self.cfg["red"])
@@ -1689,7 +1705,7 @@ class App:
                                relief="flat", bd=0, highlightthickness=0, font=(FONT, 8), width=17)
         self.movie_menu["menu"].config(bg=PANEL, fg=FG, font=(FONT, 9))
         self.movie_menu.pack(side="left", padx=(0, 0))
-        mrow = tk.Frame(root, bg=BG)
+        mrow = tk.Frame(body, bg=BG)
         mrow.pack(anchor="w", padx=18)
         self.side_glow = tk.BooleanVar(value=self.cfg["side_glow"])
         self.movie_wiz = tk.BooleanVar(value=self.cfg["movie_wiz"])
@@ -1698,17 +1714,17 @@ class App:
         self._check(mrow, "Bias light", self.movie_wiz, self.on_movie_drives)
         self._check(mrow, "Room light", self.movie_tapo, self.on_movie_drives)
         self._check(mrow, "Side screens", self.side_glow, self.on_side_glow)
-        tk.Label(root, text="Lights left unticked keep their normal level and colour. "
+        tk.Label(body, text="Lights left unticked keep their normal level and colour. "
                             "Click a glowing side screen or press Esc to stop its glow.",
                  bg=BG, fg=MUTED, font=(FONT, 8), justify="left", wraplength=440).pack(anchor="w", padx=18)
         self.side_windows = []
         self.mon_rects = {}
-        self.flux_label = tk.Label(root, text="", bg=BG, fg=BAD, font=(FONT, 8), justify="left")
+        self.flux_label = tk.Label(body, text="", bg=BG, fg=BAD, font=(FONT, 8), justify="left")
         self.flux_label.pack(anchor="w", padx=18)
-        self.readout = tk.Label(root, text="", bg=BG, fg=ACCENT, font=(FONT, 9), justify="left")
+        self.readout = tk.Label(body, text="", bg=BG, fg=ACCENT, font=(FONT, 9), justify="left")
         self.readout.pack(anchor="w", padx=18, pady=(4, 0))
 
-        presets = tk.Frame(root, bg=BG)
+        presets = tk.Frame(body, bg=BG)
         presets.pack(anchor="w", pady=(6, 0), padx=18)
         for name, val in (("Night", 8), ("Evening", 25), ("Day", 60), ("Bright", 90)):
             self._button(presets, name, lambda v=val: self.manual_level(v)).pack(side="left", padx=(0, 6))
@@ -1724,7 +1740,7 @@ class App:
         self._section("Side screen glow", "How bright the side screens glow in movie mode (%).")
         self._scale(0, 100, self.side_strength, cmd=self.on_side_strength)
 
-        opts = tk.Frame(root, bg=BG)
+        opts = tk.Frame(body, bg=BG)
         opts.pack(anchor="w", pady=(10, 0), padx=18)
         self.light_on = tk.BooleanVar(value=self.cfg["light_on"])
         self.room_on = tk.BooleanVar(value=self.cfg["room_on"])
@@ -1736,14 +1752,14 @@ class App:
         # schedule
         self._section("Schedule", "Each time is reached with a slow fade over the 90 minutes before it.")
         self.auto = tk.BooleanVar(value=self.cfg["auto"])
-        srow = tk.Frame(root, bg=BG)
+        srow = tk.Frame(body, bg=BG)
         srow.pack(anchor="w", padx=18, pady=(4, 0))
         self._check(srow, "Follow schedule", self.auto, self.on_auto)
         self.auto_label = tk.Label(srow, text="", bg=BG, fg=ACCENT, font=(FONT, 9))
         self.auto_label.pack(side="left")
         self.resume_btn = self._button(srow, "Resume", self.resume)
 
-        grid = tk.Frame(root, bg=BG)
+        grid = tk.Frame(body, bg=BG)
         grid.pack(anchor="w", padx=18, pady=(6, 0))
         for col, head in enumerate(("Time", "Level", "K or red")):
             tk.Label(grid, text=head, bg=BG, fg=MUTED, font=(FONT, 8)).grid(row=0, column=col, sticky="w", padx=(0, 8))
@@ -1761,12 +1777,13 @@ class App:
 
         # bottom row
         bottom = tk.Frame(root, bg=BG)
-        bottom.pack(fill="x", padx=18, pady=(14, 14))
+        bottom.pack(side="bottom", fill="x", padx=18, pady=(14, 14), before=self.outer)
         self.startup = tk.BooleanVar(value=os.path.exists(STARTUP_LNK))
         self._check(bottom, "Start with Windows", self.startup, self.on_startup)
         self._button(bottom, "Quit", self.quit).pack(side="right")
         self._button(bottom, "Tapo login", self.tapo_login).pack(side="right", padx=(0, 6))
 
+        self._fit_window()
         self.start_tray()
         self.update_readout()
         self.worker.start()
@@ -1797,6 +1814,7 @@ class App:
         self.tray.run_detached()
 
     def hide(self):
+        save_config(self.cfg)  # keeps the window's size and place
         if self.tray:
             self.root.withdraw()
         else:
@@ -1829,21 +1847,99 @@ class App:
         elif kind == "quit":
             self.quit()
 
+    # -- window size --------------------------------------------------------
+    @staticmethod
+    def _work_area(x, y):
+        """Usable area (without the taskbar) of the screen nearest to a point."""
+        user32 = ctypes.windll.user32
+        user32.MonitorFromPoint.restype = wintypes.HMONITOR
+        user32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
+        info = _MonitorInfoEx(cbSize=ctypes.sizeof(_MonitorInfoEx))
+        user32.GetMonitorInfoW(user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2), ctypes.byref(info))
+        r = info.rcWork
+        return r.left, r.top, r.right, r.bottom
+
+    def _fit_window(self):
+        """Open at the size and place the window was left at, or at its full size,
+        but never taller or wider than the screen it lands on."""
+        root = self.root
+        root.update_idletasks()
+        self.canvas.configure(width=self.body.winfo_reqwidth(), height=self.body.winfo_reqheight())
+        root.update_idletasks()
+        sb = self.vbar.winfo_reqwidth()
+        full_w, full_h = root.winfo_reqwidth() + sb, root.winfo_reqheight()
+        root.minsize(full_w, min(full_h, 260))
+        gm = ctypes.windll.user32.GetSystemMetrics  # title bar and frame around the client area
+        frame_w = 2 * (gm(32) + gm(92))
+        frame_h = gm(4) + 2 * (gm(33) + gm(92))
+
+        saved = self.cfg.get("window")
+        if isinstance(saved, list) and len(saved) == 4:
+            w, h, x, y = (int(v) for v in saved)
+            left, top, right, bottom = self._work_area(x + w // 2, y + frame_h // 2)
+        else:  # first run: centred on the screen with the mouse
+            w, h = full_w, full_h
+            left, top, right, bottom = self._work_area(root.winfo_pointerx(), root.winfo_pointery())
+            x = (left + right - w - frame_w) // 2
+            y = (top + bottom - min(h, bottom - top - frame_h) - frame_h) // 2
+        w = max(full_w, min(w, right - left - frame_w))
+        h = max(1, min(h, bottom - top - frame_h))
+        x = max(left, min(x, right - w - frame_w))
+        y = max(top, min(y, bottom - h - frame_h))
+        root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _remember_geometry(self, e):
+        if e.widget is not self.root or self.root.state() != "normal":
+            return
+        self.cfg["window"] = [self.root.winfo_width(), self.root.winfo_height(),
+                              self.root.winfo_x(), self.root.winfo_y()]
+
+    def _on_body_size(self, _e=None):
+        self.canvas.configure(scrollregion=(0, 0, self.body.winfo_reqwidth(), self.body.winfo_reqheight()))
+        self._update_scrollbar()
+
+    def _on_canvas_size(self, e):
+        self.canvas.itemconfigure(self._body_item, width=e.width)  # sliders stretch with the window
+        self._update_scrollbar()
+
+    def _update_scrollbar(self):
+        """Show the scroll bar only when the window is shorter than its contents."""
+        need = self.body.winfo_reqheight() > self.canvas.winfo_height()
+        shown = bool(self.vbar.winfo_manager())
+        if need and not shown:
+            self.vbar.pack(side="right", fill="y", before=self.canvas)
+        elif not need and shown:
+            self.vbar.pack_forget()
+            self.canvas.yview_moveto(0)
+
+    def _on_wheel(self, e):
+        try:
+            if str(e.widget.winfo_toplevel()) != ".":  # not the Tapo login or a side glow
+                return
+        except (AttributeError, tk.TclError):
+            return
+        if self.vbar.winfo_manager():
+            steps = -e.delta * 3 // 120 or (-1 if e.delta > 0 else 1)
+            self.canvas.yview_scroll(steps, "units")
+
     # -- widgets ------------------------------------------------------------
+    def _style(self):
+        st = ttk.Style(self.root)
+        st.theme_use("clam")
+        st.configure("LS.Horizontal.TScale", background=ACCENT, troughcolor=PANEL, bordercolor=BG,
+                     lightcolor=ACCENT, darkcolor=ACCENT, gripcount=0)
+        st.map("LS.Horizontal.TScale", background=[("active", "#ffd27a")])
+        st.configure("LS.Vertical.TScrollbar", background=PANEL, troughcolor=BG, bordercolor=BG,
+                     lightcolor=PANEL, darkcolor=PANEL, arrowcolor=MUTED, gripcount=0)
+        st.map("LS.Vertical.TScrollbar", background=[("active", "#30333b")])
+
     def _section(self, title, hint):
-        tk.Label(self.root, text=title, bg=BG, fg=FG, font=(FONT + " Semibold", 10)).pack(anchor="w", padx=18, pady=(12, 0))
-        tk.Label(self.root, text=hint, bg=BG, fg=MUTED, font=(FONT, 8)).pack(anchor="w", padx=18)
+        tk.Label(self.body, text=title, bg=BG, fg=FG, font=(FONT + " Semibold", 10)).pack(anchor="w", padx=18, pady=(12, 0))
+        tk.Label(self.body, text=hint, bg=BG, fg=MUTED, font=(FONT, 8)).pack(anchor="w", padx=18)
 
     def _scale(self, lo, hi, var, resolution=1, cmd=None):
-        if not hasattr(self, "_styled"):
-            st = ttk.Style(self.root)
-            st.theme_use("clam")
-            st.configure("LS.Horizontal.TScale", background=ACCENT, troughcolor=PANEL, bordercolor=BG,
-                         lightcolor=ACCENT, darkcolor=ACCENT, gripcount=0)
-            st.map("LS.Horizontal.TScale", background=[("active", "#ffd27a")])
-            self._styled = True
-        row = tk.Frame(self.root, bg=BG)
-        row.pack(anchor="w", padx=18, pady=(4, 0))
+        row = tk.Frame(self.body, bg=BG)
+        row.pack(fill="x", padx=18, pady=(4, 0))
 
         def moved(_v):
             snapped = int(round(float(s.get()) / resolution) * resolution)
@@ -1852,7 +1948,7 @@ class App:
 
         s = ttk.Scale(row, from_=lo, to=hi, orient="horizontal", length=340, variable=var,
                       style="LS.Horizontal.TScale", command=moved)
-        s.pack(side="left")
+        s.pack(side="left", fill="x", expand=True)
         tk.Label(row, textvariable=var, width=5, anchor="e", bg=BG, fg=FG, font=(FONT, 9)).pack(side="left", padx=(6, 0))
         return s
 
