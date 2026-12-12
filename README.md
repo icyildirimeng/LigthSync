@@ -39,7 +39,7 @@ Then double-click `light_sync.pyw`. On first run it:
 3. **Tapo bulb:**
    - In the Tapo app: Me → Third-Party Services → turn **Third-Party Compatibility on**. Without it, newer firmware uses a security mode (TPAP) that third-party apps can't use yet.
    - In Light Sync: click **Tapo login** and enter your Tapo account (see [Privacy and security](#privacy-and-security)).
-4. **f.lux:** you can uninstall it. Light Sync's screen tint replaces it, and while f.lux is still running Light Sync leaves the screen colour to it.
+4. **f.lux:** uninstall it. Light Sync's screen tint replaces it, and the two would fight over the screen colour.
 
 If a bulb isn't found automatically, put its IP address in `light_sync_config.json` (`bulb_ip` for WiZ, `tapo_ip` for Tapo) while the app is closed. Your router's device list shows the IP.
 
@@ -81,6 +81,16 @@ Anything unticked keeps its normal level, colour and schedule. The lights dim in
 
 The movie screen is sampled 5 times a second at 48×27 pixels, with the Windows **Desktop Duplication** API: the graphics card shrinks each frame and only the small picture is copied back. A sample takes under 1 ms (about 20 ms with the older GDI method on a 1440p screen), and only while movie mode is on. Each sampled pixel is the average of a block of the screen, so small bright details don't make the colours jump. If Desktop Duplication isn't available, Light Sync falls back to GDI by itself, and `"movie_capture": "gdi"` forces it. Changing your screen arrangement or main display is picked up within a few seconds.
 
+### Game mode
+
+With **Game mode** ticked (the default), Light Sync stays out of the way while a fullscreen game is in front:
+
+- **The monitors are left alone.** DDC/CI talks to the monitor over its video cable, and on some monitors and graphics cards that causes a short hitch. So there's no polling for the monitor's buttons, and level changes (a schedule fade, say) wait until you leave the game. The bulbs and the screen tint still follow straight away.
+- **Nothing gets re-checked behind the game.** Light Sync doesn't re-check the screen arrangement, because a game switching resolution isn't a new arrangement. It also doesn't re-write the tint, since some games set their own gamma.
+- **Also pause movie mode in games** (ticked by default) stops the screen capture and the side screen glow too, and the bulbs go back to their normal settings. Untick it to keep the lights following the game's picture.
+
+A game counts as "in front" when it fills its whole screen without a title bar (borderless or exclusive fullscreen). Browsers, video players, slideshows and the Windows lock screen don't count, so movie mode keeps working for fullscreen video. To exclude another app, add its file name to `not_games` in the settings file. The window shows which game paused things, and everything catches up within a couple of seconds of leaving it.
+
 **Limitation:** DRM-protected video in a browser (Netflix, Disney+ and others in Edge or Chrome) shows up black to every screen capture method, so the lights can't follow it. Local video files and YouTube work. The log notes when protected video is being blacked out.
 
 ## Schedule
@@ -118,6 +128,8 @@ Settings are saved in `light_sync_config.json` next to the script. It's created 
 | `bias_area` | 0.4 | Top part of the picture the bias light follows (1.0 = whole picture). |
 | `side_strength` | 0.7 | Side screen glow brightness (also the slider). |
 | `side_smooth` | 0.5 | Side screen softness: 0 = sharp and quick, 1 = very soft and slow. |
+| `game_mode` / `game_pauses_movie` | true / true | Game mode, and whether it pauses movie mode too (also the tick boxes). |
+| `not_games` | `[]` | More fullscreen apps that aren't games, by file name, e.g. `["myplayer.exe"]`. |
 
 Status and errors go to `light_sync.log` (the last ~200 lines).
 

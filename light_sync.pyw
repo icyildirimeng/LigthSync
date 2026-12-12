@@ -14,7 +14,8 @@ With "Follow schedule" on, Level and Colour glide between the times in the
 schedule. Moving a slider (or the monitor's own buttons) pauses the schedule
 until its next time point.
 
-Also: screen tint (replaces f.lux), red light, and a movie mode where the lights
+Also: screen tint (replaces f.lux), red light, a game mode that leaves the monitors
+alone during fullscreen games, and a movie mode where the lights
 and the screens beside the movie follow the colours on screen.
 
 Windows only. Needs Python 3.11+, plus `python-kasa` for Tapo bulbs and
@@ -103,6 +104,9 @@ DEFAULTS = {
     "side_glow": True,       # movie mode makes the screens beside the movie glow with its edge colours
     "side_strength": 0.7,    # how bright that glow is (0..1)
     "side_smooth": 0.5,      # 0 = sharp and quick, 1 = very soft and slow (blur, evening out, gliding)
+    "game_mode": True,       # while a fullscreen game is in front, leave the monitors alone (no DDC/CI)
+    "game_pauses_movie": True,  # ... and pause movie mode's screen capture too
+    "not_games": [],         # more fullscreen apps (file names, e.g. "myplayer.exe") that aren't games
     "bulb_ip": None,
     "bulb_mac": None,
     "tapo_ip": None,
@@ -204,8 +208,8 @@ def schedule_at(points, now, fade=90):
 
 
 # --------------------------------------------------------------------------- #
-# f.lux: read the screen tint it applies (each display's gamma ramp) and turn it
-# into a colour temperature. f.lux has no API; this needs no setup in f.lux.
+# Colour temperature <-> gamma ramp: the tint scales each display's ramp, and a
+# ramp read back is turned into a temperature to tell whether it is already tinted.
 # --------------------------------------------------------------------------- #
 def kelvin_rgb(k):
     """Approximate white point of a black body at k kelvin, 0..1 per channel."""
@@ -224,7 +228,7 @@ def ramp_to_kelvin(r, g, b):
     """Colour temperature that best matches the top of a gamma ramp."""
     if r <= 0:
         return None
-    gr, br = min(g / r, 1.0), min(b / r, 1.0)  # ratios ignore f.lux's dimming and calibration gain
+    gr, br = min(g / r, 1.0), min(b / r, 1.0)  # ratios ignore dimming and calibration gain
     best = min(_K_TABLE, key=lambda e: (e[2] / e[1] - gr) ** 2 + (e[3] / e[1] - br) ** 2)
     return best[0]
 
@@ -322,7 +326,7 @@ class ScreenTint:
                 except OSError:
                     pass
             return ramp
-        return self.saved.get(dev, IDENTITY_RAMP)  # already tinted (f.lux, or left over from a crash)
+        return self.saved.get(dev, IDENTITY_RAMP)  # already tinted (left over from a crash, or another app)
 
     def apply(self, kelvin):
         """Tint all displays to `kelvin`; None removes the tint."""
@@ -765,13 +769,107 @@ def dominant_colour(pixels, prev_bin=None, row_weights=None):
     return rgb, best, brightness
 
 
-def flux_running():
+# --------------------------------------------------------------------------- #
+# Game mode: which app is in front, and does it fill its whole screen
+# --------------------------------------------------------------------------- #
+_k32p = ctypes.WinDLL("kernel32")  # own instance: argtypes here don't affect other callers
+_k32p.OpenProcess.restype = wintypes.HANDLE
+_k32p.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_k32p.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                             ctypes.POINTER(wintypes.DWORD)]
+_k32p.CloseHandle.argtypes = [wintypes.HANDLE]
+
+_u32g = ctypes.WinDLL("user32")
+_u32g.GetForegroundWindow.restype = wintypes.HWND
+_u32g.IsIconic.argtypes = [wintypes.HWND]
+_u32g.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_u32g.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+_u32g.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_u32g.MonitorFromWindow.restype = wintypes.HMONITOR
+_u32g.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+_u32g.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+_u32g.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+try:
+    _u32g.SetThreadDpiAwarenessContext.restype = ctypes.c_ssize_t
+    _u32g.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_ssize_t]
+    _set_thread_dpi = _u32g.SetThreadDpiAwarenessContext
+except AttributeError:  # before Windows 10 1607
+    _set_thread_dpi = None
+
+
+def process_name(pid):
+    """File name of a process in lower case, or "" if Windows won't say (anti-cheat, etc.)."""
+    h = _k32p.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
     try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq flux.exe", "/NH"], capture_output=True,
-                             text=True, creationflags=0x08000000, timeout=10).stdout
-        return "flux.exe" in out.lower()
-    except (OSError, subprocess.SubprocessError):
-        return False
+        buf, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        if not _k32p.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return ""
+        return os.path.basename(buf.value).lower()
+    finally:
+        _k32p.CloseHandle(h)
+
+
+# Apps that go fullscreen without being games: browsers and video players (movie
+# mode is for them), slideshows, and Windows' own fullscreen screens.
+NOT_GAMES = [
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe",
+    "vlc.exe", "mpv.exe", "mpc-hc.exe", "mpc-hc64.exe", "mpc-be.exe", "mpc-be64.exe", "potplayer.exe",
+    "potplayermini.exe", "potplayermini64.exe", "wmplayer.exe", "video.ui.exe", "microsoft.media.player.exe",
+    "applicationframehost.exe", "kodi.exe", "plex.exe", "plex htpc.exe", "jellyfinmediaplayer.exe",
+    "stremio.exe", "powerpnt.exe", "microsoft.photos.exe", "photos.exe", "lockapp.exe", "searchhost.exe",
+    "startmenuexperiencehost.exe", "shellexperiencehost.exe", "explorer.exe",
+]
+_SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+_WS_CAPTION = 0x00C00000
+
+
+def fullscreen_app():
+    """The app in front, if it fills its whole screen the way a game does: its file
+    name in lower case ("" if Windows won't say). None for anything else: a normal
+    or maximised window, the desktop, or this app's own side-screen glow."""
+    hwnd = _u32g.GetForegroundWindow()
+    if not hwnd or _u32g.IsIconic(hwnd):
+        return None
+    state = ctypes.c_int()
+    exclusive = (ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0
+                 and state.value == 3)  # QUNS_RUNNING_D3D_FULL_SCREEN: exclusive fullscreen
+    if not exclusive:
+        cls = ctypes.create_unicode_buffer(64)
+        _u32g.GetClassNameW(hwnd, cls, 64)
+        if cls.value in _SHELL_CLASSES:
+            return None
+        if _u32g.GetWindowLongW(hwnd, -16) & _WS_CAPTION == _WS_CAPTION:  # GWL_STYLE: has a title bar
+            return None
+        # both rectangles in real pixels, whatever the scaling of the screen the game is on
+        old = _set_thread_dpi(-4) if _set_thread_dpi else 0  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        try:
+            r = wintypes.RECT()
+            info = _MonitorInfoEx(cbSize=ctypes.sizeof(_MonitorInfoEx))
+            if not (_u32g.GetWindowRect(hwnd, ctypes.byref(r))
+                    and _u32g.GetMonitorInfoW(_u32g.MonitorFromWindow(hwnd, 2), ctypes.byref(info))):
+                return None
+        finally:
+            if old:
+                _set_thread_dpi(old)
+        m = info.rcMonitor
+        if r.left > m.left or r.top > m.top or r.right < m.right or r.bottom < m.bottom:
+            return None
+    pid = wintypes.DWORD()
+    _u32g.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value == os.getpid():
+        return None
+    return process_name(pid.value)
+
+
+def game_in_front(cfg):
+    """File name of the fullscreen game in front ("a fullscreen game" if Windows
+    won't name it), or None."""
+    exe = fullscreen_app()
+    if exe is None or exe in NOT_GAMES or exe in {n.lower() for n in cfg.get("not_games", [])}:
+        return None
+    return exe or "a fullscreen game"
 
 
 def next_point_time(points, now):
@@ -1141,15 +1239,21 @@ class Worker(threading.Thread):
         self._last_target = None
         self.tint = ScreenTint()
         self.stopping = False
-        self.flux = None              # f.lux running? (then we leave the screen tint to it)
         self._movie = None            # movie-mode state while it is on
         self.edges = None             # latest left/right edge colours of the movie screen
         self._drives = (False, False)  # which lights movie mode is driving now: (WiZ, Tapo)
         self._amb_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.game = None              # game mode: file name of the fullscreen game in front
+        self._game_holds_movie = False  # ... and movie mode is paused for it
+        self._game_error = False
 
     def request(self, target):
         with self._lock:
             self._target = target
+        self._wake.set()
+
+    def nudge(self):
+        """Look at the settings (e.g. game mode) again now instead of at the next wake."""
         self._wake.set()
 
     def reconnect_tapo(self):
@@ -1207,10 +1311,9 @@ class Worker(threading.Thread):
     # -- loop ---------------------------------------------------------------
     def run(self):
         self._connect()
-        last_retry = last_poll = last_flux = last_tint = last_layout = 0.0
+        last_retry = last_poll = last_tint = last_layout = last_game = 0.0
         while not self.stopping:
-            movie = self._last_target and self._last_target.get("movie")
-            self._wake.wait(timeout=1 / self.cfg["movie_hz"] if movie else self.cfg["poll_seconds"])
+            self._wake.wait(timeout=1 / self.cfg["movie_hz"] if self._movie else self.cfg["poll_seconds"])
             self._wake.clear()
             if self.stopping:
                 break
@@ -1218,6 +1321,11 @@ class Worker(threading.Thread):
             if self._reconnect_tapo:
                 self._reconnect_tapo = False
                 self._tapo_connect()
+
+            now = time.time()
+            if now - last_game >= 1 or self._target:  # before _apply: it holds back what games mind
+                last_game = now
+                self._game_check()
 
             with self._lock:
                 target, self._target = self._target, None
@@ -1227,16 +1335,11 @@ class Worker(threading.Thread):
             if self._movie:
                 self._movie_step()
 
+            # While a game is in front (self.game), three things wait until it is left:
+            # screen re-scans (a game changing resolution is not a new arrangement, and
+            # a re-scan talks DDC/CI to every monitor), gamma re-writes (games may set
+            # their own) and DDC/CI reads for the monitor's buttons.
             now = time.time()
-            if now - last_flux > 30:
-                last_flux = now
-                running = flux_running()
-                if running != self.flux:
-                    self.flux = running
-                    self.events.put(("flux", {"running": running}))
-                    if self._last_target:
-                        self._apply(self._last_target)  # take over (or hand back) the tint
-
             if now - last_retry > 60:
                 last_retry = now
                 if self.bulb and not self.bulb.ip and self.bulb.discover():
@@ -1246,17 +1349,17 @@ class Worker(threading.Thread):
                     if self._last_target:
                         self._apply(self._last_target)
 
-            if now - last_layout > 3:
+            if now - last_layout > 3 and not self.game:
                 last_layout = now
                 if screen_layout() != self._layout:
                     time.sleep(1.5)  # let Windows finish rearranging
                     self._layout_changed()
 
-            if now - last_tint > 5:
+            if now - last_tint > 5 and not self.game:
                 last_tint = now
                 self.tint.refresh()
 
-            if not target and now - last_poll >= self.cfg["poll_seconds"]:
+            if not target and not self.game and now - last_poll >= self.cfg["poll_seconds"]:
                 last_poll = now
                 if self.cfg["follow_monitor"] and now > self._quiet_until:
                     self._poll()
@@ -1271,19 +1374,18 @@ class Worker(threading.Thread):
     def _apply(self, t):
         self._last_target = t
         self._lead = t.get("lead")
-        if self.monitors:
+        if self.monitors and not self.game:  # in a game, monitor changes wait until it is left
             for key, (bl, c) in t["mons"].items():
                 ap = self._applied.setdefault("mon", {}).setdefault(key, {})
                 for code, name, val in ((VCP_BRIGHTNESS, "bl", bl), (VCP_CONTRAST, "c", c)):
                     if ap.get(name) != val and self.monitors.write(key, code, val):
                         ap[name] = val
 
-        tint = None if self.flux else t["tint"]  # while f.lux runs, the screen tint is left to it
-        if self._applied.get("tint", "none") != tint:
-            self.tint.apply(tint)
-            self._applied["tint"] = tint
+        if self._applied.get("tint", "none") != t["tint"]:
+            self.tint.apply(t["tint"])
+            self._applied["tint"] = t["tint"]
 
-        if t["movie"]:
+        if t["movie"] and not self._game_holds_movie:
             if self._movie and self._movie["key"] != t["movie_mon"]:
                 self._stop_movie()  # a different screen was picked
             if not self._movie:
@@ -1318,6 +1420,29 @@ class Worker(threading.Thread):
             else:
                 self.events.put(("tapo", {"status": self.tapo.status, "ip": self.tapo.ip, "mac": self.tapo.mac}))
         self._quiet_until = time.time() + 3
+
+    # -- game mode --------------------------------------------------------------
+    def _game_check(self):
+        """Notice a fullscreen game coming to the front or being left, and hold back
+        (or catch up on) what could make it stutter."""
+        exe = None
+        if self.cfg.get("game_mode", True):
+            try:
+                exe = game_in_front(self.cfg)
+                self._game_error = False
+            except Exception as e:  # never let detection stop the worker
+                if not self._game_error:
+                    log(f"game mode: detection failed: {e!r}")
+                    self._game_error = True
+        holds_movie = bool(exe and self.cfg.get("game_pauses_movie", True))
+        if (exe, holds_movie) == (self.game, self._game_holds_movie):
+            return
+        if exe != self.game:
+            log(f"game mode: {exe} in front" if exe else "game mode: game left")
+        self.game, self._game_holds_movie = exe, holds_movie
+        self.events.put(("game", {"exe": exe, "movie_paused": holds_movie}))
+        if self._last_target:
+            self._apply(self._last_target)  # pause or resume movie mode; catch up on the monitors
 
     # -- movie mode -------------------------------------------------------------
     def _start_movie(self, key):
@@ -1654,7 +1779,6 @@ class App:
         root.title(APP_TITLE)
         root.configure(bg=BG)
         root.protocol("WM_DELETE_WINDOW", self.hide)  # X goes to the tray; "Quit" exits
-        self.flux = False            # f.lux running (then it keeps the screen tint)
         self.tray = None
         self._style()
 
@@ -1717,10 +1841,19 @@ class App:
         tk.Label(body, text="Lights left unticked keep their normal level and colour. "
                             "Click a glowing side screen or press Esc to stop its glow.",
                  bg=BG, fg=MUTED, font=(FONT, 8), justify="left", wraplength=440).pack(anchor="w", padx=18)
+        grow = tk.Frame(body, bg=BG)
+        grow.pack(anchor="w", padx=18, pady=(6, 0))
+        self.game_mode = tk.BooleanVar(value=self.cfg["game_mode"])
+        self.game_movie = tk.BooleanVar(value=self.cfg["game_pauses_movie"])
+        self._check(grow, "Game mode", self.game_mode, self.on_game_mode)
+        self._check(grow, "Also pause movie mode in games", self.game_movie, self.on_game_mode)
+        self.game_label = tk.Label(body, text="", bg=BG, fg=MUTED, font=(FONT, 8), justify="left", wraplength=440)
+        self.game_label.pack(anchor="w", padx=18)
+        self.game = None             # the fullscreen game in front, as the worker last reported
+        self.game_movie_paused = False
+        self.update_game_label()
         self.side_windows = []
         self.mon_rects = {}
-        self.flux_label = tk.Label(body, text="", bg=BG, fg=BAD, font=(FONT, 8), justify="left")
-        self.flux_label.pack(anchor="w", padx=18)
         self.readout = tk.Label(body, text="", bg=BG, fg=ACCENT, font=(FONT, 9), justify="left")
         self.readout.pack(anchor="w", padx=18, pady=(4, 0))
 
@@ -2010,13 +2143,12 @@ class App:
                         room_offset=self.room_offset.get(), light_on=self.light_on.get(),
                         room_on=self.room_on.get(), follow_monitor=self.follow.get(),
                         red=self.red.get(), screen_tint=self.tint_on.get(), movie=self.movie.get())
-        self.update_flux_label()
         self.update_readout()
         if self._ready:
             self.worker.request(self.targets())
 
     def set_sliders(self, level=None, colour=None, red=None):
-        """Move sliders from code (schedule, f.lux, monitor buttons) without counting as a manual change."""
+        """Move sliders from code (schedule, monitor buttons) without counting as a manual change."""
         lvl = self.level.get() if level is None else level
         col = self.colour.get() if colour is None else colour
         self._expected = (lvl, col, self.offset.get(), self.room_offset.get())  # before .set()
@@ -2078,8 +2210,32 @@ class App:
         self.side_glow.set(False)
         self.on_side_glow()
 
+    def on_game_mode(self):
+        self.cfg.update(game_mode=self.game_mode.get(), game_pauses_movie=self.game_movie.get())
+        save_config(self.cfg)
+        self.update_game_label()
+        self.worker.nudge()
+
+    def on_game(self, d):
+        """A fullscreen game came to the front or was left (from the worker)."""
+        self.game, self.game_movie_paused = d["exe"], d["movie_paused"]
+        self.update_game_label()
+        self.update_side_glow()
+
+    def update_game_label(self):
+        if not self.game_mode.get():
+            text, fg = "Game mode off: monitor sync and movie mode carry on in fullscreen games.", MUTED
+        elif self.game:
+            paused = "Monitor sync and movie mode paused" if self.game_movie_paused else "Monitor sync paused"
+            text, fg = f"{paused}: {self.game} is in front. Everything catches up when you leave it.", ACCENT
+        else:
+            text = ("While a fullscreen game is in front, the monitors are left alone (no DDC/CI)"
+                    + (" and movie mode pauses." if self.game_movie.get() else "."))
+            fg = MUTED
+        self.game_label.config(text=text, fg=fg)
+
     def update_side_glow(self):
-        want = self.movie.get() and self.side_glow.get()
+        want = self.movie.get() and self.side_glow.get() and not self.game_movie_paused
         if not want:
             self.close_side_glow()
             return
@@ -2113,15 +2269,6 @@ class App:
             for s in self.side_windows:
                 s.draw(edges[s.side])
         self.root.after(1000 // SideGlow.FPS, self.side_tick)
-
-    def update_flux_label(self):
-        if self.flux and self.tint_on.get():
-            text = ("f.lux is running, so it keeps control of the screen colour. Quit or uninstall\n"
-                    "f.lux and Light Sync takes over within 30 seconds.")
-        else:
-            text = ""
-        self.flux_label.config(text=text)
-        self.flux_label.pack_configure(pady=(2, 0) if text else 0)
 
     # -- user actions -------------------------------------------------------
     def on_slider(self):
@@ -2253,11 +2400,6 @@ class App:
         except queue.Empty:
             pass
         self.root.after(150, self.drain_events)
-
-    def on_flux(self, d):
-        """f.lux started or stopped."""
-        self.flux = d["running"]
-        self.update_flux_label()
 
     def on_monitor(self, d):
         mons = self.cfg["monitors"]
